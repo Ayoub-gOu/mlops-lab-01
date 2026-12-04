@@ -12,7 +12,10 @@ Ce service :
   de features simples (tenure, plaintes, durée de session, type d’abonnement,
   région) ;
 - journalise chaque requête de prédiction dans `logs/predictions.log` au
-  format JSON (une ligne par prédiction).
+  format JSON (une ligne par prédiction) ;
+- garantit un `request_id` pour chaque prédiction : celui fourni par le client
+  (validé) ou, à défaut, un identifiant généré côté serveur. Il est renvoyé
+  dans le corps de la réponse et dans le header `X-Request-ID`.
 
 
 Cette API illustre une étape "Serve" dans un pipeline MLOps minimal :
@@ -23,13 +26,14 @@ d’inférence léger.
 
 import json
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
 
 import joblib
 import pandas as pd
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field
 
 
@@ -74,7 +78,9 @@ class PredictRequest(BaseModel):
     region : str
         Région ("NA", "EU", "AF", "AS", ...). Normalisée en majuscules.
     request_id : Optional[str]
-        Identifiant de corrélation optionnel fourni par le client.
+        Identifiant de corrélation optionnel fourni par le client
+        (1 à 64 caractères : lettres, chiffres, '.', '_' ou '-').
+        S'il est absent, l'API en génère un.
     """
 
 
@@ -83,7 +89,10 @@ class PredictRequest(BaseModel):
     avg_session_minutes: float = Field(..., ge=0.0, le=500.0)
     plan_type: str
     region: str
-    request_id: Optional[str] = None
+    request_id: Optional[str] = Field(
+        default=None,
+        pattern=r"^[A-Za-z0-9._-]{1,64}$",  # Pydantic v2 ; en v1 : regex=
+    )
 
 
 
@@ -230,7 +239,7 @@ def health() -> dict[str, Any]:
 
 
 @app.post("/predict")
-def predict(req: PredictRequest) -> dict[str, Any]:
+def predict(req: PredictRequest, response: Response) -> dict[str, Any]:
     """
     Endpoint de prédiction de churn.
 
@@ -240,13 +249,19 @@ def predict(req: PredictRequest) -> dict[str, Any]:
     - la probabilité de churn,
     - la latence d'inférence en millisecondes,
     - le nom du modèle utilisé,
-    - l'identifiant de requête (s'il est fourni).
+    - l'identifiant de requête (fourni par le client ou généré).
+
+
+    L'identifiant est aussi renvoyé dans le header `X-Request-ID`, y compris
+    en cas d'erreur (400/500).
 
 
     Paramètres
     ----------
     req : PredictRequest
         Données d'entrée validées par Pydantic.
+    response : Response
+        Objet réponse FastAPI, utilisé pour poser le header X-Request-ID.
 
 
     Retour
@@ -261,10 +276,20 @@ def predict(req: PredictRequest) -> dict[str, Any]:
         - 500 si le modèle ne peut pas être chargé,
         - 400 si une erreur survient lors de la prédiction.
     """
+    # ID fourni par le client (déjà validé par Pydantic), sinon généré
+    request_id = req.request_id or uuid.uuid4().hex
+    response.headers["X-Request-ID"] = request_id
+    err_headers = {"X-Request-ID": request_id}
+
+
     try:
         model_name, model = load_model_if_needed()
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=500,
+            detail=f"[{request_id}] {exc}",
+            headers=err_headers,
+        ) from exc
 
 
     # Normalisation minimale côté API (cohérente avec le prétraitement)
@@ -287,13 +312,14 @@ def predict(req: PredictRequest) -> dict[str, Any]:
     except Exception as exc:
         raise HTTPException(
             status_code=400,
-            detail=f"Erreur de prédiction : {exc}",
+            detail=f"[{request_id}] Erreur de prédiction : {exc}",
+            headers=err_headers,
         ) from exc
     latency_ms = (time.perf_counter() - start) * 1000.0
 
 
     out: dict[str, Any] = {
-        "request_id": req.request_id,
+        "request_id": request_id,
         "model_version": model_name,
         "prediction": pred,
         "probability": round(proba, 6),
